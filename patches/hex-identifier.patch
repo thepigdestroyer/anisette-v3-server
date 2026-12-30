@@ -1,0 +1,194 @@
+diff --git a/README.md b/README.md
+index c35d7c0..c071cae 100644
+--- a/README.md
++++ b/README.md
+@@ -53,7 +53,7 @@ All four endpoints accept an optional `?backend=android|macos|windows` query par
+ | --- | --- | --- |
+ | `/` | `GET` | Returns Anisette V1 headers (`X-Apple-I-MD`, `X-Apple-I-MD-M`, `X-MMe-Client-Info`, etc.) using the server's persisted identity (`404` under `--v3-only`) |
+ | `/v3/client_info` | `GET`, `HEAD` | Returns `client_info` and `user_agent` strings for V3 clients |
+-| `/v3/get_headers` | `POST` | Generates V3 OTP headers from client-supplied Base64 `identifier` and `adi_pb` |
++| `/v3/get_headers` | `POST` | Generates V3 OTP headers from `identifier` (Base64 or hex) and `adi_pb` (Base64) |
+ | `/v3/provisioning_session` | `GET` (WebSocket) | Interactive V3 device provisioning session |
+ 
+ ## Documentation
+diff --git a/crates/anisette/src/protocol.rs b/crates/anisette/src/protocol.rs
+index 0405fc2..613fa52 100644
+--- a/crates/anisette/src/protocol.rs
++++ b/crates/anisette/src/protocol.rs
+@@ -3,7 +3,10 @@ pub use crate::binary::verify_sha256;
+ use base64::{Engine, engine::general_purpose::STANDARD};
+ use serde::{Deserialize, Serialize};
+ use std::{collections::BTreeMap, fmt, num::NonZeroU64};
+-use uuid::{Uuid, fmt::Hyphenated};
++use uuid::{
++    Uuid,
++    fmt::{Hyphenated, Simple},
++};
+ 
+ pub const DSID: i64 = -2;
+ pub const ADI_ERR_NOT_PROVISIONED: i32 = -45061;
+@@ -176,14 +179,21 @@ impl Identifier {
+         self.0.into_bytes()
+     }
+ 
+-    /// Decodes an identifier from its standard Base64 representation.
++    /// Decodes a V3 identifier from padded standard Base64 or unhyphenated hex.
++    /// The alphabets overlap, but 16 bytes encode to 24 or 32 characters respectively.
+     ///
+     /// # Errors
+-    /// Returns an error unless standard Base64 decodes to exactly 16 bytes.
++    /// Returns an error unless the input encodes exactly 16 bytes in one of these formats.
+     pub fn decode(encoded: &str) -> Result<Self, InputError> {
+         let mut bytes = [0; 16];
+-        match STANDARD.decode_slice(encoded, &mut bytes) {
+-            Ok(16) => Ok(Self::from_bytes(bytes)),
++        match encoded.len() {
++            24 if STANDARD.decode_slice(encoded, &mut bytes) == Ok(16) => {
++                Ok(Self::from_bytes(bytes))
++            }
++            Simple::LENGTH => encoded
++                .parse::<Simple>()
++                .map(|uuid| Self(uuid.into_uuid()))
++                .map_err(|_| InputError::InvalidIdentifier),
+             _ => Err(InputError::InvalidIdentifier),
+         }
+     }
+@@ -251,7 +261,7 @@ impl HeadersRequest {
+     /// Decodes the identifier and opaque state from a header request.
+     ///
+     /// # Errors
+-    /// Returns an error for malformed Base64, an identifier other than 16 bytes, or empty or oversized state.
++    /// Returns an error for an invalid identifier or empty, oversized, or malformed Base64 state.
+     pub fn decode(&self) -> Result<(Identifier, Vec<u8>), InputError> {
+         Ok((
+             Identifier::decode(&self.identifier)?,
+diff --git a/crates/anisette/tests/protocol.rs b/crates/anisette/tests/protocol.rs
+index e3e9ccc..9faca04 100644
+--- a/crates/anisette/tests/protocol.rs
++++ b/crates/anisette/tests/protocol.rs
+@@ -12,6 +12,18 @@ fn identifier_uses_uuid_byte_order_and_android_string_prefix() {
+     assert_eq!(id.android_adi_identifier(), "00112233-4455-66");
+ }
+ 
++#[test]
++fn hex_identifiers_decode_to_the_same_bytes_as_standard_base64() {
++    let expected = Identifier::decode("ABEiM0RVZneImaq7zN3u/w==").unwrap();
++    for hex in [
++        "00112233445566778899aabbccddeeff",
++        "00112233445566778899AABBCCDDEEFF",
++        "00112233445566778899AaBbCcDdEeFf",
++    ] {
++        assert_eq!(Identifier::decode(hex).unwrap().bytes(), expected.bytes());
++    }
++}
++
+ #[test]
+ fn binary_hashes_require_lowercase_and_local_user_ids_use_uppercase() {
+     use anisette::{binary::verify_sha256, provisioning::local_user_id};
+@@ -23,7 +35,7 @@ fn binary_hashes_require_lowercase_and_local_user_ids_use_uppercase() {
+ }
+ 
+ #[test]
+-fn rejects_non_uuid_lengths_and_non_standard_base64() {
++fn rejects_malformed_identifiers_and_wrong_decoded_lengths() {
+     let reject = |input: &str| {
+         assert_eq!(
+             Identifier::decode(input).unwrap_err(),
+@@ -31,9 +43,14 @@ fn rejects_non_uuid_lengths_and_non_standard_base64() {
+         );
+     };
+     reject("");
++    reject("00112233445566778899aabbccddeef");
++    reject("00112233445566778899aabbccddeeff0");
++    reject("00112233445566778899aabbccddeefg");
++    reject("00112233-4455-6677-8899-aabbccddeeff");
+     reject(&STANDARD.encode([0]));
+     reject(&STANDARD.encode([0; 15]));
+     reject(&STANDARD.encode([0; 17]));
++    reject(&STANDARD.encode([0; 18]));
+     reject(&STANDARD.encode([0; 32]));
+     reject("!");
+     reject("ABEiM0RVZneImaq7zN3u_w==");
+diff --git a/crates/anisette/tests/session.rs b/crates/anisette/tests/session.rs
+index d7f0cd8..bdbcbe6 100644
+--- a/crates/anisette/tests/session.rs
++++ b/crates/anisette/tests/session.rs
+@@ -1,6 +1,6 @@
+ //! State-machine tests with a fake backend; these do not validate Apple provisioning or OTPs.
+ use anisette::{
+-    protocol::{EndMessage, MAX_MESSAGE_BYTES},
++    protocol::{EndMessage, HeadersRequest, Identifier, MAX_MESSAGE_BYTES},
+     session::{ProvisioningContext, Session},
+ };
+ use serde_json::{Value, json};
+@@ -102,6 +102,31 @@ fn handshake_is_ordered_and_success_drops_without_cancel() {
+     assert_eq!(c.routing, None);
+ }
+ 
++#[test]
++fn hex_identifier_is_consistent_across_provisioning_and_headers() {
++    let hex = "00112233445566778899aabbccddeeff";
++    let expected = Identifier::decode("ABEiM0RVZneImaq7zN3u/w==").unwrap();
++    let mut session = Session::new();
++    let message = serde_json::to_vec(&json!({"identifier": hex})).unwrap();
++    let reply = session.receive::<_, ()>(&message, |id| {
++        assert_eq!(id, expected);
++        Ok(Fake {
++            calls: Rc::default(),
++            cpim: CPIM,
++            state: STATE,
++        })
++    });
++    assert_eq!(reply, Some(json!({"result":"GiveStartProvisioningData"})));
++    start(&mut session);
++    let finish = send(&mut session, json!({"ptm":"cA==","tk":"dA=="}));
++    let request: HeadersRequest = serde_json::from_value(json!({
++        "identifier": hex,
++        "adi_pb": finish["adi_pb"],
++    }))
++    .unwrap();
++    assert_eq!(request.decode().unwrap(), (expected, vec![0, 255]));
++}
++
+ #[test]
+ fn extended_finish_forwards_the_clients_exact_routing_value() {
+     let calls = Rc::default();
+diff --git a/docs/protocol.md b/docs/protocol.md
+index 8a2c54a..19fbbff 100644
+--- a/docs/protocol.md
++++ b/docs/protocol.md
+@@ -6,14 +6,14 @@ The HTTP and WebSocket routes follow [Dadoum/anisette-v3-server (`source/app.d`)
+ | --- | --- | --- | --- |
+ | `/` | `GET` | None | V1 headers JSON object |
+ | `/v3/client_info` | `GET`, `HEAD` | None | `{"client_info":"...","user_agent":"..."}` |
+-| `/v3/get_headers` | `POST` | `{"identifier":"<Base64>","adi_pb":"<Base64>"}` | `{"result":"Headers","X-Apple-I-MD":"...","X-Apple-I-MD-M":"...","X-Apple-I-MD-RINFO":"..."}` |
++| `/v3/get_headers` | `POST` | `{"identifier":"<Base64 or hex>","adi_pb":"<Base64>"}` | `{"result":"Headers","X-Apple-I-MD":"...","X-Apple-I-MD-M":"...","X-Apple-I-MD-RINFO":"..."}` |
+ | `/v3/provisioning_session` | `GET` (WebSocket) | Interactive JSON handshake below | Interactive JSON handshake below |
+ 
+ ## V3 provisioning handshake
+ 
+ ```text
+ server -> {"result":"GiveIdentifier"}
+-client -> {"identifier":"<Base64 of 16 bytes>"}
++client -> {"identifier":"<Base64 or hex of 16 bytes>"}
+ server -> {"result":"GiveStartProvisioningData"}
+ client -> {"spim":"<Base64>"}
+ server -> {"result":"GiveEndProvisioningData","cpim":"<Base64>"}
+@@ -24,7 +24,7 @@ server closes connection
+ 
+ ## Identifiers and state envelopes
+ 
+-- `identifier` is standard padded Base64 encoding of 16 raw bytes. UUID formatting preserves byte order without Windows mixed-endian swapping. Android passes the first 16 characters of the uppercase hyphenated UUID string to ADI. The ADI `DSID` is `-2i64` (`0xfffffffffffffffe`).
++- `identifier` represents 16 raw bytes. Both V3 endpoints accept standard padded Base64 (as sent by `omnisette`) or unhyphenated hex (as sent by [SideSign](https://github.com/SideStore/SideSign/blob/a731c0d5a9a6617c7b385ae493e07ffb7f81cd5d/Sources/Anisette/RemoteAnisetteDataProvider.swift)). UUID formatting preserves byte order without Windows mixed-endian swapping. Android passes the first 16 characters of the uppercase hyphenated UUID string to ADI. The ADI `DSID` is `-2i64` (`0xfffffffffffffffe`).
+ - `adi_pb` is Base64-encoded state stored opaquely by the V3 client:
+   - `android`: raw `adi.pb` file bytes.
+   - `macos`: JSON envelope (`provider: "macos-adid"`, `version: 1`) bundling virtual filesystem files.
+@@ -45,7 +45,7 @@ The profile matches `/v3/client_info`. [Static header settings](operations.md#ru
+ 
+ ## Validation and resource budgets
+ 
+-- `identifier` must decode to exactly 16 bytes using canonical padded standard Base64.
++- `identifier` must be 24 characters of canonical padded standard Base64 decoding to exactly 16 bytes, or exactly 32 ASCII hex digits (case-insensitive). No other binary field accepts hex as an alternative encoding.
+ - Binary provisioning fields (`spim`, `ptm`, `tk`) are bounded to 64 KiB decoded, and `adi_pb` is bounded to 3 MiB decoded; incoming WebSocket client messages are bounded to 256 KiB, while HTTP request bodies and outbound WebSocket state payloads are bounded to 4 MiB + 4 KiB (`413 Payload Too Large` on oversized HTTP bodies).
+ - WebSocket upgrades reject browser `Origin` headers (`400 Bad Request`) to prevent cross-site WebSocket hijacking on loopback.
+ - All HTTP responses include `Cache-Control: no-store` and `Implementation-Version: anisette-server-rs/<version>`.
